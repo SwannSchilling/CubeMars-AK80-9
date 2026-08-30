@@ -164,17 +164,36 @@ class AkSeriesActuator:
         arm.move_to(180.0, speed=2000, accel=2000)
     """
     
-    def __init__(self, channel="can0", drive_id=104, bitrate=500000):
+    def __init__(self, channel="can0", drive_id=104, bitrate=1000000, bus=None):
+        """
+        Args:
+            channel:  SocketCAN interface (e.g. "can0").
+            drive_id: Motor CAN ID (lower 8 bits of the extended frame ID).
+            bitrate:  Bitrate requested when we open the bus ourselves
+                      (1 Mbps per the CubeMars manual V3.2.0). Ignored when
+                      a pre-opened `bus` is supplied.
+            bus:      Optional pre-opened can.Bus to SHARE with other motors.
+                      Pass the SAME bus object to every motor on one physical
+                      bus; the last instance created should be the one that
+                      closes it (or call bus.shutdown() yourself).
+        """
         self.drive_id = drive_id
         self.channel = channel
-        
-        # Open CAN bus (interface parameter for python-can >= 4.2.0)
-        try:
-            self.bus = can.Bus(channel=channel, interface='socketcan', bitrate=bitrate)
-        except TypeError:
-            # Fallback for older python-can versions
-            self.bus = can.Bus(channel=channel, bustype='socketcan', bitrate=bitrate)
-        print(f"[OK] Connected to {channel} @ {bitrate//1000} kbps | Drive ID: {drive_id}")
+        self._owns_bus = bus is None
+
+        if bus is not None:
+            # Shared-bus mode (multi-motor). The caller owns open/close.
+            self.bus = bus
+        else:
+            # Open CAN bus (interface parameter for python-can >= 4.2.0)
+            try:
+                self.bus = can.Bus(channel=channel, interface='socketcan', bitrate=bitrate)
+            except TypeError:
+                # Fallback for older python-can versions
+                self.bus = can.Bus(channel=channel, bustype='socketcan', bitrate=bitrate)
+
+        bus_kind = "shared bus" if not self._owns_bus else f"{bitrate//1000} kbps"
+        print(f"[OK] Connected to {channel} ({bus_kind}) | Drive ID: {drive_id}")
     
     def send_control(self, mode_id, data_bytes, repeat=1, delay=0.02):
         """Send a control frame to the motor."""
@@ -256,9 +275,11 @@ class AkSeriesActuator:
                 time.sleep(1.0 / send_hz)
             return True
         
-        # Continuous broadcast + feedback polling
+        # Continuous broadcast + feedback polling.
+        # NOTE: no bus.set_filters() here — on a SHARED bus (multiple motors)
+        # a per-call filter would clobber the other motors' filters. We match
+        # on arbitration_id in software instead (see the recv below).
         feedback_id = make_can_id(FEEDBACK_STATUS, self.drive_id)
-        self.bus.set_filters([{'can_id': feedback_id, 'can_mask': 0x1FFFFFFF, 'extended': True}])
         
         start_time = time.time()
         last_print = time.time()
@@ -278,7 +299,8 @@ class AkSeriesActuator:
             # Try to receive feedback (short timeout to keep the loop responsive)
             try:
                 msg_recv = self.bus.recv(timeout=0.01)
-                if msg_recv and len(msg_recv.data) >= 8:
+                if (msg_recv and msg_recv.arbitration_id == feedback_id
+                        and len(msg_recv.data) >= 8):
                     feedback = decode_feedback(list(msg_recv.data))
                     
                     if feedback:
@@ -304,6 +326,31 @@ class AkSeriesActuator:
         print(f"[WARN] Timeout waiting for {pos_deg:.1f}° (sent {frame_count} frames)")
         return False
     
+    # ----------------------------------------------------------------
+    # MODE 6: SINGLE FRAME (for synchronized multi-motor loops)
+    # ----------------------------------------------------------------
+    def send_position_velocity_frame(self, pos_deg, speed_erpm, accel_erpm_s2):
+        """
+        Send a SINGLE Mode 6 (Position-Velocity) frame, non-blocking.
+
+        Use this in a tight control loop, calling it on every motor each tick,
+        to drive several motors in SYNC (the blocking move_to() above cannot
+        be interleaved). Remember the motor needs CONTINUOUS frames — call
+        this every control tick until the target is reached.
+
+        Returns the CAN ID that was sent.
+        """
+        payload = pack_position_velocity(pos_deg, speed_erpm, accel_erpm_s2)
+        can_id = make_can_id(MODE_POSITION_VELOCITY, self.drive_id)
+        msg = can.Message(
+            arbitration_id=can_id,
+            data=list(payload),
+            is_extended_id=True,
+            dlc=len(payload)
+        )
+        self.bus.send(msg)
+        return can_id
+
     # ----------------------------------------------------------------
     # MODE 4: SIMPLE POSITION LOOP (CONTINUOUS BROADCAST)
     # ----------------------------------------------------------------
@@ -340,19 +387,26 @@ class AkSeriesActuator:
     # ----------------------------------------------------------------
     def read_feedback(self, timeout=0.1):
         """
-        Read the latest feedback frame from the motor.
-        
+        Read the latest feedback frame from THIS motor.
+
+        Safe on a shared bus: we do NOT (re)set the bus filter here (that would
+        clobber other motors' filters); instead we pull frames off the bus and
+        return the first one whose arbitration_id matches this motor. Frames
+        belonging to other motors are skipped. With periodic feedback this is
+        fine — a frame consumed by a concurrent read is simply replaced by the
+        next one a few ms later.
+
         Returns a dict with keys: position, speed, current, temperature, error
+        or None if no matching frame arrived within `timeout`.
         """
         feedback_id = make_can_id(FEEDBACK_STATUS, self.drive_id)
-        
-        self.bus.set_filters([
-            {'can_id': feedback_id, 'can_mask': 0x1FFFFFFF, 'extended': True}
-        ])
-        
-        msg = self.bus.recv(timeout=timeout)
-        if msg and len(msg.data) >= 8:
-            return decode_feedback(list(msg.data))
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            msg = self.bus.recv(timeout=0.01)
+            if msg is None:
+                continue
+            if msg.arbitration_id == feedback_id and len(msg.data) >= 8:
+                return decode_feedback(list(msg.data))
         return None
     
     def get_position(self):
@@ -369,9 +423,14 @@ class AkSeriesActuator:
         print("[OK] Motor disabled")
     
     def close(self):
-        """Close the CAN bus connection."""
-        self.bus.shutdown()
-        print("[OK] CAN bus closed")
+        """Close the CAN bus connection (only if this instance owns it).
+
+        In shared-bus mode, call close() on at most one instance, or simply
+        `bus.shutdown()` yourself.
+        """
+        if self._owns_bus:
+            self.bus.shutdown()
+            print("[OK] CAN bus closed")
 
 
 # ============================================================================

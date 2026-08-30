@@ -478,31 +478,63 @@ for t in range(200):
 motor.close()
 ```
 
-### Multi-Motor Control
+### Multi-Motor Control (e.g. AK80-9 + AK10-9)
+
+Both motors use the same CAN protocol and can be driven from one host over a
+single SocketCAN interface — each motor is addressed by its own CAN drive ID.
+
+**Prerequisites:**
+- Each motor configured in the CubeMars upper-computer app with a **unique CAN ID**
+  (examples below: AK80-9 = `0x68`/104, AK10-9 = `0x69`/105), 1 Mbps, periodic feedback.
+- Both motors on the same CAN bus (CAN_H/CAN_L, 120 Ω termination at each end).
+- The AK80-9 and AK10-9 have very different torque/speed envelopes — use
+  different, conservative speed limits per motor.
+
+**Quick start (demo script):**
+
+```bash
+python3 drive_two_motors.py
+```
+
+Streams telemetry from both motors, sets temporary origins, then runs a
+synchronized small-angle position test. Edit the IDs and speed limits at the
+top of the script to match your setup.
+
+**Using the shared bus in your own code:**
 
 ```python
-from cubemars_control import AK80_9_Motor
+import can
+from can_ak_seriesmvp import AkSeriesActuator
 import time
 
-# Create multiple motors (each needs unique CAN ID)
-motor1 = AK80_9_Motor(motor_id=0x01)
-motor2 = AK80_9_Motor(motor_id=0x02)
-motor3 = AK80_9_Motor(motor_id=0x03)
+# ONE bus, two motors
+bus = can.Bus(channel="can0", interface="socketcan", bitrate=1000000)
+ak80 = AkSeriesActuator(channel="can0", drive_id=0x68, bus=bus)  # AK80-9
+ak10 = AkSeriesActuator(channel="can0", drive_id=0x69, bus=bus)  # AK10-9
 
-motors = [motor1, motor2, motor3]
-target_positions = [0, 90, 180]
+# Synchronized ~50 Hz control loop
+while True:
+    ak80.send_position_velocity_frame(target80_deg, 1000, 1000)  # ERPM
+    ak10.send_position_velocity_frame(target10_deg, 2000, 2000)  # ERPM
+    fb80 = ak80.read_feedback(timeout=0.01)
+    fb10 = ak10.read_feedback(timeout=0.01)
+    if fb80 and fb10 and reached(fb80, fb10):
+        break
+    time.sleep(0.01)
 
-# Synchronized movement
-for i in range(50):
-    for motor, target in zip(motors, target_positions):
-        motor.set_position_speed(target, speed_rpm=2000, accel_rpm=2000)
-        motor.update()
-    time.sleep(0.05)
-
-# Cleanup
-for motor in motors:
-    motor.close()
+bus.shutdown()
 ```
+
+Notes:
+- `read_feedback()` matches frames by arbitration ID, so it is safe when both
+  motors stream on the shared bus (no per-call filter clobbering).
+- `close()` only shuts the bus down when that instance opened it itself.
+- For multi-turn positions beyond ±3200°, enable the optional 4-byte position
+  feedback frame (control mode 16, param `0x8000`) and decode `0x2Axx`.
+
+> **Status of the older scripts:** `can_CubeMars.py`, `canCubeMarsArduino.py`,
+> `can_driver.py` and `can_test.py` are earlier single-motor drafts, kept for
+> reference only. New work should use `can_ak_seriesmvp.py` + `drive_two_motors.py`.
 
 ## API Reference
 
